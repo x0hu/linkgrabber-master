@@ -2,6 +2,7 @@ import React from 'react';
 import {createRoot} from 'react-dom/client';
 import LinkList from './components/LinkList';
 import AddressResults from './components/AddressResults';
+import {tabDataKey} from './constants';
 
 const target = document.getElementById('LinkList');
 const root = createRoot(target);
@@ -20,13 +21,18 @@ function blockedDomainsSet(blockedDomains) {
 
 (async function() {
   const queryParams = new URLSearchParams(window.location.search);
-  const session = await chrome.storage.session.get('tabData');
-  const data = session?.tabData[queryParams.get('tab_id')];
+  const key = tabDataKey(queryParams.get('tab_id'));
+  // Read results and settings in parallel.
+  const [session, settings] = await Promise.all([
+    chrome.storage.session.get(key),
+    chrome.storage.sync.get(['blockedDomains']).catch(() => ({})),
+  ]);
+  const data = session?.[key];
   if (!data) {
     root.render(<LinkList expired={true} />);
     return;
   }
-  const {blockedDomains} = await chrome.storage.sync.get(['blockedDomains']);
+  const {blockedDomains} = settings;
   document.title = 'Extracted Links for ' + data.source;
   root.render(
     <AddressResults

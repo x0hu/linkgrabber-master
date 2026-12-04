@@ -8,7 +8,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function setup({frames = [{frameId: 0}, {frameId: 1}], inject} = {}) {
   let start, close, counter = 0;
   const opened = [], timers = new Map();
-  const session = {tabData: {}};
+  const session = {};
   const chrome = {
     runtime: {onInstalled: {addListener() {}}, getURL: value => 'chrome-extension://test/' + value},
     action: {onClicked: {addListener: fn => { start = fn; }}},
@@ -16,7 +16,7 @@ function setup({frames = [{frameId: 0}, {frameId: 1}], inject} = {}) {
     tabs: {onRemoved: {addListener: fn => { close = fn; }}, create: data => opened.push(data)},
     webNavigation: {getAllFrames: async () => frames},
     scripting: {executeScript: inject},
-    storage: {session: {get: async () => session, set: async value => Object.assign(session, value)}},
+    storage: {session: {get: async () => session, set: async value => Object.assign(session, value), remove: async key => { delete session[key]; }}},
   };
   vm.runInNewContext(code, {chrome, window: {}, crypto: {randomUUID: () => String(++counter)}, setTimeout: fn => { const id = ++counter; timers.set(id, fn); return id; }, clearTimeout: id => timers.delete(id)});
   return {start, close, opened, timers, session};
@@ -33,7 +33,7 @@ test('failed injections do not hold successful frame results until timeout', asy
   state.start({id: 7, url: 'https://site.test/', index: 0}); await tick();
   assert.equal(state.opened.length, 1);
   assert.equal(state.timers.size, 0);
-  assert.equal(state.session.tabData[7].links[0].href, 'https://project.test/api');
+  assert.equal(state.session['tabData:7'].links[0].href, 'https://project.test/api');
 });
 
 test('overlapping scans ignore stale completion and create only the latest result tab', async () => {
@@ -48,7 +48,7 @@ test('overlapping scans ignore stale completion and create only the latest resul
   state.start(tab); await tick();
   finishOld([{result: [link('https://project.test/old')]}]); await tick();
   assert.equal(state.opened.length, 1);
-  assert.equal(state.session.tabData[7].links[0].href, 'https://project.test/new');
+  assert.equal(state.session['tabData:7'].links[0].href, 'https://project.test/new');
 });
 
 test('fallback retains completed frames and ignores later completion', async () => {
@@ -64,7 +64,7 @@ test('fallback retains completed frames and ignores later completion', async () 
   assert.equal(state.opened.length, 1);
   finishSlow([{result: [link('https://project.test/slow')]}]); await tick();
   assert.equal(state.opened.length, 1);
-  assert.equal(state.session.tabData[7].links.length, 1);
+  assert.equal(state.session['tabData:7'].links.length, 1);
 });
 
 test('installs and invokes the real asynchronous content script through the worker', async () => {
@@ -85,5 +85,17 @@ test('installs and invokes the real asynchronous content script through the work
   }});
   state.start({id: 7, url: 'https://site.test/', index: 0}); await tick();
   assert.equal(state.opened.length, 1);
-  assert.equal(state.session.tabData[7].links[0].evmAddress, address);
+  assert.equal(state.session['tabData:7'].links[0].evmAddress, address);
+});
+
+test('closing a tab removes only that tab\'s results', async () => {
+  const state = setup({frames: [{frameId: 0}], inject: async options => {
+    if (options.files) return [{frameId: 0, documentId: 'doc0'}];
+    return [{result: [link('https://project.test/api')]}];
+  }});
+  state.start({id: 7, url: 'https://site.test/', index: 0}); await tick();
+  state.start({id: 8, url: 'https://other.test/', index: 1}); await tick();
+  state.close(7); await tick();
+  assert.equal(state.session['tabData:7'], undefined);
+  assert.equal(state.session['tabData:8'].links[0].href, 'https://project.test/api');
 });

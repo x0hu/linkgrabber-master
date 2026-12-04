@@ -161,3 +161,79 @@ test('remote cache misses fall back to RPC, while hits populate local storage', 
   assert.equal(writes.length, 1);
   assert.equal(writes[0].name, 'Token');
 });
+
+test('stale catalog is used immediately and refreshed in the background', async () => {
+  const local = storage({rpcCatalog: {at: Date.now() - 2 * 24 * 60 * 60 * 1000, chains: {1: urls}}});
+  let finish;
+  const catalog = await loadRpcCatalog(local, () => new Promise(resolve => { finish = resolve; }));
+  assert.deepEqual(catalog, {1: urls});
+  assert.ok(finish, 'refresh started');
+  finish({ok: true, json: async () => [{chainId: 1, rpc: ['https://fresh.test']}]});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(local.data.rpcCatalog.chains[1], ['https://fresh.test']);
+  assert.ok(Date.now() - local.data.rpcCatalog.at < 1000);
+});
+
+test('a failed first catalog download is not retried on every results page', async () => {
+  const local = storage();
+  let calls = 0;
+  const offline = async () => { calls++; throw new Error('offline'); };
+  await loadRpcCatalog(local, offline);
+  const catalog = await loadRpcCatalog(local, offline);
+  assert.equal(calls, 1);
+  assert.ok(CHAINS.every(chain => publicRpcUrls(catalog[chain.id]).length > 0));
+  local.data.rpcCatalogFailedAt = Date.now() - 2 * 60 * 60 * 1000;
+  await loadRpcCatalog(local, offline);
+  assert.equal(calls, 2);
+});
+
+test('overlapping cache writes share one storage write without losing entries', async () => {
+  const local = storage();
+  let writes = 0;
+  const set = local.set.bind(local);
+  local.set = async values => { writes++; return set(values); };
+  const entries = Array.from({length: 6}, (_, i) => ({address, chainId: i + 1, checkedAt: 10}));
+  await Promise.all(entries.map(entry => persistAddressMetadata(local, [entry])));
+  assert.equal(writes, 1);
+  assert.equal(Object.keys(local.data.addressMetadata).length, 6);
+});
+
+test('cache stays bounded to the newest 5000 entries', async () => {
+  const addressMetadata = Object.fromEntries(Array.from({length: 5000}, (_, i) => [`1:${i}`, {checkedAt: i + 1}]));
+  const local = storage({addressMetadata});
+  await persistAddressMetadata(local, [{address, chainId: 1, checkedAt: 99999}]);
+  assert.equal(Object.keys(local.data.addressMetadata).length, 5000);
+  assert.ok(local.data.addressMetadata['1:' + address]);
+  assert.equal(local.data.addressMetadata['1:0'], undefined);
+});
+
+test('lookups run one worker per chain and still complete every batch', async () => {
+  const catalog = Object.fromEntries(CHAINS.map(chain => [chain.id, [`https://rpc-${chain.id}.test`]]));
+  const addresses = Array.from({length: 20}, (_, index) => '0x' + (index + 1).toString(16).padStart(40, '0'));
+  let active = 0, peak = 0;
+  const fetcher = async (url, options) => {
+    const chainId = Number(url.match(/rpc-(\d+)/)[1]);
+    active++; peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    active--;
+    return response(options.body, chainId);
+  };
+  let values = [];
+  const result = await enrichAddresses(addresses, CHAINS, {storage: storage({rpcCatalog: {at: Date.now(), chains: catalog}}), onResults: v => { values = v; }, fetcher});
+  assert.equal(result.failed, 0);
+  assert.equal(values.length, addresses.length * CHAINS.length);
+  assert.equal(peak, CHAINS.length);
+});
+
+test('a single chain keeps the previous four parallel lookups', async () => {
+  const addresses = Array.from({length: 80}, (_, index) => '0x' + (index + 1).toString(16).padStart(40, '0'));
+  let active = 0, peak = 0;
+  const fetcher = async (url, options) => {
+    active++; peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    active--;
+    return response(options.body);
+  };
+  await enrichAddresses(addresses, [CHAINS[1]], {storage: storage({rpcCatalog: {at: Date.now(), chains: {1: urls}}}), onResults: () => {}, fetcher});
+  assert.equal(peak, 4);
+});

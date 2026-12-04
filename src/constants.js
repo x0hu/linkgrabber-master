@@ -4,6 +4,7 @@ export const DEFAULT_SETTINGS = {
   groupByDomain: true,
 };
 
-export const DEFAULT_SESSION = {
-  tabData: {},
-}; 
+// Each tab's scan results live under their own session key.
+export function tabDataKey(tabId) {
+  return 'tabData:' + String(tabId);
+}

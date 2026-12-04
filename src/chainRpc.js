@@ -11,6 +11,7 @@ export const RPC_TIMEOUT_MS = 2500;
 export const LOOKUP_BUDGET_MS = 15000;
 export const ADDRESS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_LOOKUP_WORKERS = 12;
 
 export function publicRpcUrls(rpcs = []) {
   return [...new Set(rpcs.map(rpc => typeof rpc === 'string' ? rpc : rpc?.url).filter(value => {
@@ -39,21 +40,45 @@ async function fetchJson(url, options, timeout, fetcher, signal) {
   }
 }
 
+export const CATALOG_RETRY_MS = 60 * 60 * 1000;
+
+async function fetchRpcCatalog(storage, fetcher, signal) {
+  const catalog = await fetchJson('https://chainlist.org/rpcs.json', {}, RPC_TIMEOUT_MS, fetcher, signal);
+  if (!Array.isArray(catalog)) throw new Error('Invalid catalog');
+  const chains = Object.fromEntries(CHAINS.map(chain => {
+    const entry = catalog.find(item => item.chainId === chain.id);
+    const urls = publicRpcUrls(entry?.rpc);
+    return [chain.id, urls.length ? urls : fallbackCatalog[chain.id]];
+  }));
+  try { await storage.set({rpcCatalog: {at: Date.now(), chains}}); } catch (e) { /* Cache is optional. */ }
+  return chains;
+}
+
+async function recordCatalogFailure(storage) {
+  try { await storage.set({rpcCatalogFailedAt: Date.now()}); } catch (e) { /* Retry next time. */ }
+}
+
+// The catalog is a multi-megabyte download. A stale copy is used at once and
+// refreshed in the background; only a first run waits for it. A failed
+// download is not retried for an hour so each results page does not pay the
+// full timeout again.
 export async function loadRpcCatalog(storage, fetcher = fetch, signal) {
-  let saved;
+  let saved, failedAt = 0;
   try { saved = (await storage.get('rpcCatalog')).rpcCatalog; } catch (e) { /* Use bundled endpoints. */ }
   if (saved && Date.now() - saved.at < CACHE_TTL_MS) return saved.chains;
+  try { failedAt = Number((await storage.get('rpcCatalogFailedAt')).rpcCatalogFailedAt) || 0; } catch (e) { /* Retry now. */ }
+  const retry = Date.now() - failedAt >= CATALOG_RETRY_MS;
+  if (saved) {
+    if (retry) fetchRpcCatalog(storage, fetcher).catch(() => recordCatalogFailure(storage));
+    return saved.chains;
+  }
+  if (!retry) return fallbackCatalog;
   try {
-    const catalog = await fetchJson('https://chainlist.org/rpcs.json', {}, RPC_TIMEOUT_MS, fetcher, signal);
-    if (!Array.isArray(catalog)) throw new Error('Invalid catalog');
-    const chains = Object.fromEntries(CHAINS.map(chain => {
-      const entry = catalog.find(item => item.chainId === chain.id);
-      const urls = publicRpcUrls(entry?.rpc);
-      return [chain.id, urls.length ? urls : fallbackCatalog[chain.id]];
-    }));
-    try { await storage.set({rpcCatalog: {at: Date.now(), chains}}); } catch (e) { /* Cache is optional. */ }
-    return chains;
-  } catch (e) { return saved?.chains || fallbackCatalog; }
+    return await fetchRpcCatalog(storage, fetcher, signal);
+  } catch (e) {
+    if (!signal?.aborted) await recordCatalogFailure(storage);
+    return fallbackCatalog;
+  }
 }
 
 // Some older tokens return bytes32 rather than an ABI string.
@@ -125,20 +150,34 @@ export function createRpcClient({fetcher = fetch, random = Math.random, now = Da
 
 // Web Locks serialize the read/merge/write across extension result tabs.
 // The promise queue also serializes callers in environments without Web Locks.
+// Calls made while a write is queued join that write, so concurrent lookup
+// workers share one read/merge/write instead of repeating it per batch.
+const CACHE_LIMIT = 5000;
 let cacheWrites = Promise.resolve();
+let queuedWrite = null;
 export function persistAddressMetadata(storage, entries) {
+  if (queuedWrite && queuedWrite.storage === storage) {
+    queuedWrite.entries.push(...entries);
+    return queuedWrite.promise;
+  }
+  const write = {storage, entries: [...entries]};
   const save = async () => {
     const {addressMetadata = {}} = await storage.get('addressMetadata');
-    for (const entry of entries) {
+    for (const entry of write.entries) {
       const key = `${entry.chainId}:${entry.address}`;
       if (!addressMetadata[key] || addressMetadata[key].checkedAt <= entry.checkedAt) addressMetadata[key] = entry;
     }
-    const bounded = Object.fromEntries(Object.entries(addressMetadata).sort((a, b) => b[1].checkedAt - a[1].checkedAt).slice(0, 5000));
+    const all = Object.entries(addressMetadata);
+    const bounded = all.length > CACHE_LIMIT ? Object.fromEntries(all.sort((a, b) => b[1].checkedAt - a[1].checkedAt).slice(0, CACHE_LIMIT)) : addressMetadata;
     await storage.set({addressMetadata: bounded});
   };
-  const run = () => typeof navigator !== 'undefined' && navigator.locks ? navigator.locks.request('linkgrabber-address-cache', save) : save();
-  cacheWrites = cacheWrites.catch(() => {}).then(run);
-  return cacheWrites;
+  const run = () => {
+    if (queuedWrite === write) queuedWrite = null;
+    return typeof navigator !== 'undefined' && navigator.locks ? navigator.locks.request('linkgrabber-address-cache', save) : save();
+  };
+  queuedWrite = write;
+  write.promise = cacheWrites = cacheWrites.catch(() => {}).then(run);
+  return write.promise;
 }
 
 export async function enrichAddresses(addresses, chains, {storage, onResults, signal, fetcher = fetch, budgetMs = LOOKUP_BUDGET_MS, forceRefresh = false, resolver = null}) {
@@ -190,7 +229,10 @@ export async function enrichAddresses(addresses, chains, {storage, onResults, si
       } catch (e) { failed++; }
     }
   }
-  await Promise.all(Array.from({length: 4}, worker));
+  // Jobs are ordered by offset, so chains interleave and each worker usually
+  // talks to a different chain's RPC hosts. One worker per chain (minimum 4).
+  const workers = Math.min(MAX_LOOKUP_WORKERS, Math.max(4, new Set(jobs.map(job => job.chain.id)).size));
+  await Promise.all(Array.from({length: workers}, worker));
   await Promise.all(remoteWrites);
   return {failed: failed + jobs.length, skipped: Math.max(0, unique.length - selected.length)};
 }

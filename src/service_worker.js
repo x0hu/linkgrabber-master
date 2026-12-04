@@ -1,11 +1,8 @@
 import {getLinkIdentity} from './linkIdentity';
+import {tabDataKey} from './constants';
 
 const DEFAULT_SETTINGS = {
   blockedDomains: ['bad1.example.com', 'bad2.example.com', 'bad4.example.com'],
-};
-
-const DEFAULT_SESSION = {
-  tabData: {},
 };
 
 // Longer than the content script's bounded JavaScript scan, including its final fetch batch.
@@ -39,13 +36,13 @@ function finalizeCollection(tabId, scanId) {
     }
   });
 
-  chrome.storage.session.get(DEFAULT_SESSION).then(session => {
-    session.tabData[tabId] = {
+  // One key per tab: a scan or tab close touches only that tab's results.
+  chrome.storage.session.set({
+    [tabDataKey(tabId)]: {
       scanId,
       source: collection.sourceUrl,
       links: allLinks,
-    };
-    return chrome.storage.session.set(session);
+    },
   }).then(() => {
     chrome.tabs.create({
       index: collection.tabIndex + 1,
@@ -130,8 +127,5 @@ chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
     pendingCollections.delete(tabId);
   }
 
-  chrome.storage.session.get(DEFAULT_SESSION).then(session => {
-    delete session.tabData[tabId];
-    chrome.storage.session.set(session);
-  });
+  chrome.storage.session.remove(tabDataKey(tabId)).catch(() => {});
 });

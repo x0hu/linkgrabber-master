@@ -20,6 +20,9 @@
   padding: 2px 6px;
   word-wrap: break-word;
   background-color: #2a2a2a;
+  /* Skip layout and paint for off-screen rows on very large result pages. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 20px;
 }
 
 .LinkListItem:nth-child(odd) {
